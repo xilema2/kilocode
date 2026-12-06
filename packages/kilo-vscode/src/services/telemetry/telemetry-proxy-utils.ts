@@ -9,7 +9,10 @@ export function buildTelemetryPayload(
 ): { event: string; properties: Record<string, unknown> } {
   return {
     event,
-    properties: { ...providerProperties, ...properties },
+    properties: {
+      ...providerProperties,
+      ...properties,
+    },
   }
 }
 

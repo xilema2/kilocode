@@ -1,29 +1,33 @@
-import { Component, For, createMemo } from "solid-js"
+import { Component, For, Show, createMemo } from "solid-js"
 import { Card } from "@kilocode/kilo-ui/card"
+import { Select } from "@kilocode/kilo-ui/select"
+import { Switch } from "@kilocode/kilo-ui/switch"
+import { TextField } from "@kilocode/kilo-ui/text-field"
+import { Tooltip } from "@kilocode/kilo-ui/tooltip"
 import { useConfig } from "../../context/config"
 import { useLanguage } from "../../context/language"
 import { useProvider } from "../../context/provider"
 import { useSession } from "../../context/session"
+import { useSpeechToTextModels } from "../../context/speech-to-text-models"
 import { parseModelString } from "../../../../src/shared/provider-model"
 import { ModelSelectorBase } from "../shared/ModelSelector"
 import { ThinkingSelectorBase } from "../shared/ThinkingSelector"
 import SettingsRow from "./SettingsRow"
-import { AUTOCOMPLETE_SELECTOR_MODELS, getAutocompleteSelection } from "./autocomplete-model-selector"
+import { DEFAULT_SPEECH_TO_TEXT_MODEL } from "../../../../src/speech-to-text/models"
+import {
+  hasCustomSpeechToTextSource,
+  hasSpeechToTextAccess,
+  selectedSpeechToTextModel,
+} from "../speech-to-text/availability"
+import { speechToTextModelOptions } from "../speech-to-text/model-selector"
+import { preserveVariant } from "../../context/session-variant-store"
 
 const ModelsTab: Component = () => {
-  const { config, settings, updateConfig, updateSetting } = useConfig()
+  const { config, settings, updateConfig, updateSetting, features } = useConfig()
   const language = useLanguage()
   const provider = useProvider()
   const session = useSession()
-
-  const autocompleteProvider = () => {
-    const v = settings()["autocomplete.provider"]
-    return typeof v === "string" ? v : undefined
-  }
-  const autocompleteModel = () => {
-    const v = settings()["autocomplete.model"]
-    return typeof v === "string" ? v : undefined
-  }
+  const speechModels = useSpeechToTextModels()
 
   function handleModelSelect(configKey: "model" | "small_model") {
     return (providerID: string, modelID: string) => {
@@ -36,15 +40,23 @@ const ModelsTab: Component = () => {
   }
 
   const subagentModel = createMemo(() => parseModelString(config().subagent_model ?? undefined))
-  const subagentVariants = createMemo(() => {
-    const model = provider.findModel(subagentModel())
-    return model?.variants ? Object.keys(model.variants) : []
-  })
+  const speechModel = createMemo(() => selectedSpeechToTextModel(config(), speechModels.models()))
+  const speechOptions = createMemo(() => speechToTextModelOptions(speechModels.models()))
+  const speechOption = createMemo(() => speechOptions().find((item) => item.value === speechModel()))
+  const kiloReady = createMemo(() => hasSpeechToTextAccess(config(), provider.authStates()))
+  const customSpeech = createMemo(() => hasCustomSpeechToTextSource(config()))
+
+  function updateSpeech(patch: Record<string, string | null>) {
+    updateConfig({ experimental: { ...config().experimental, ...patch } })
+  }
+  const variantKey = createMemo(() => config().subagent_model ?? undefined)
+  const subagentVariants = createMemo(() => Object.keys(provider.findModel(subagentModel())?.variants ?? {}))
   const subagentVariant = createMemo(() => {
-    const list = subagentVariants()
-    if (list.length === 0) return undefined
-    const value = config().subagent_variant ?? undefined
-    return value && list.includes(value) ? value : undefined
+    const key = variantKey()
+    if (!key) return undefined
+    const value = config().subagent_variant_overrides?.[key]
+    if (value) return value
+    return config().subagent_model === key ? (config().subagent_variant ?? undefined) : undefined
   })
 
   function handleSubagentModelSelect(providerID: string, modelID: string) {
@@ -52,16 +64,23 @@ const ModelsTab: Component = () => {
       updateConfig({ subagent_model: null, subagent_variant: null })
       return
     }
-    const model = { providerID, modelID }
-    const variants = provider.findModel(model)?.variants
-    const list = variants ? Object.keys(variants) : []
-    const value = config().subagent_model === `${providerID}/${modelID}` ? config().subagent_variant : undefined
-    const variant = value && list.includes(value) ? value : list[0]
-    updateConfig({ subagent_model: `${providerID}/${modelID}`, subagent_variant: variant ?? null })
+    const value = `${providerID}/${modelID}`
+    const list = Object.keys(provider.findModel({ providerID, modelID })?.variants ?? {})
+    const next = preserveVariant(subagentVariant(), list)
+    updateConfig({
+      subagent_model: value,
+      ...(config().subagent_model === value ? {} : { subagent_variant: null }),
+      ...(next ? { subagent_variant_overrides: { ...config().subagent_variant_overrides, [value]: next } } : {}),
+    })
   }
 
-  function handleSubagentVariantSelect(value: string) {
-    updateConfig({ subagent_variant: value })
+  function updateSubagentVariant(value: string | null) {
+    const key = variantKey()
+    if (!key) return
+    updateConfig({
+      subagent_variant_overrides: { [key]: value },
+      ...(config().subagent_model === key ? { subagent_variant: null } : {}),
+    })
   }
 
   const allAgents = createMemo(() => session.agents())
@@ -72,20 +91,18 @@ const ModelsTab: Component = () => {
         updateConfig({ agent: { [agentName]: { model: null } } })
         return
       }
-      updateConfig({ agent: { [agentName]: { model: `${providerID}/${modelID}` } } })
+      const current = config().agent?.[agentName]?.variant ?? undefined
+      const list = Object.keys(provider.findModel({ providerID, modelID })?.variants ?? {})
+      const next = preserveVariant(current, list)
+      updateConfig({
+        agent: {
+          [agentName]: {
+            model: `${providerID}/${modelID}`,
+            ...(current && !list.includes(current) ? { variant: next ?? null } : {}),
+          },
+        },
+      })
     }
-  }
-
-  function handleAutocompleteModelSelect(providerID: string, modelID: string) {
-    if (!providerID || !modelID) {
-      // Clearing both keys reverts to the resolved server-side default. Users
-      // who pick "Not set" follow future default changes automatically.
-      updateSetting("autocomplete.provider", null)
-      updateSetting("autocomplete.model", null)
-      return
-    }
-    updateSetting("autocomplete.provider", providerID)
-    updateSetting("autocomplete.model", modelID)
   }
 
   return (
@@ -124,7 +141,7 @@ const ModelsTab: Component = () => {
           title={language.t("settings.providers.subagentModel.title")}
           description={language.t("settings.providers.subagentModel.description")}
         >
-          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+          <div style={{ display: "flex", "flex-direction": "column", "align-items": "flex-end", gap: "8px" }}>
             <ModelSelectorBase
               value={subagentModel()}
               onSelect={handleSubagentModelSelect}
@@ -134,30 +151,119 @@ const ModelsTab: Component = () => {
               label={language.t("settings.providers.subagentModel.title")}
               description={language.t("settings.providers.subagentModel.description")}
             />
-            <ThinkingSelectorBase
-              variants={subagentVariants()}
-              value={subagentVariant()}
-              onSelect={handleSubagentVariantSelect}
-              placement="bottom-start"
-            />
+            <Show when={subagentVariants().length > 0}>
+              <ThinkingSelectorBase
+                variants={subagentVariants()}
+                value={subagentVariant()}
+                onSelect={(value) => updateSubagentVariant(value)}
+                onClear={() => updateSubagentVariant(null)}
+                allowClear
+                clearLabel={language.t("settings.providers.notSet")}
+                placement="bottom-start"
+                globalTrigger={false}
+              />
+            </Show>
           </div>
         </SettingsRow>
         <SettingsRow
-          title={language.t("settings.autocomplete.model.title")}
-          description={language.t("settings.autocomplete.model.description")}
-          last
+          title={language.t("settings.context.compactionModel.title")}
+          description={language.t("settings.context.compactionModel.description")}
         >
           <ModelSelectorBase
-            value={getAutocompleteSelection(autocompleteProvider(), autocompleteModel())}
-            onSelect={handleAutocompleteModelSelect}
+            value={parseModelString(config().agent?.compaction?.model ?? undefined)}
+            onSelect={(providerID, modelID) =>
+              updateConfig({
+                agent: { compaction: { model: providerID && modelID ? `${providerID}/${modelID}` : null } },
+              })
+            }
             placement="bottom-start"
-            models={AUTOCOMPLETE_SELECTOR_MODELS}
-            favorites={false}
             allowClear
-            clearLabel={language.t("settings.providers.notSet")}
-            label={language.t("settings.autocomplete.model.title")}
-            description={language.t("settings.autocomplete.model.description")}
+            clearLabel={language.t("settings.context.compactionModel.useChatModel")}
+            label={language.t("settings.context.compactionModel.title")}
+            description={language.t("settings.context.compactionModel.description")}
           />
+        </SettingsRow>
+        <SettingsRow
+          title={language.t("settings.models.speechToTextBaseUrl.title")}
+          description={language.t("settings.models.speechToTextBaseUrl.description")}
+        >
+          <TextField
+            value={config().experimental?.speech_to_text_base_url ?? ""}
+            placeholder={language.t("settings.models.speechToTextBaseUrl.placeholder")}
+            onChange={(value: string) => updateSpeech({ speech_to_text_base_url: value.trim() || null })}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title={language.t("settings.models.speechToTextApiKey.title")}
+          description={language.t("settings.models.speechToTextApiKey.description")}
+        >
+          <TextField
+            type="password"
+            value={config().experimental?.speech_to_text_api_key ?? ""}
+            placeholder={language.t("settings.models.speechToTextApiKey.placeholder")}
+            disabled={!customSpeech()}
+            onChange={(value: string) => updateSpeech({ speech_to_text_api_key: value.trim() || null })}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title={language.t("settings.models.speechToTextModel.title")}
+          description={
+            !features().speechToText
+              ? language.t("settings.models.speechToText.remoteDescription")
+              : customSpeech()
+                ? language.t("settings.models.speechToTextModel.customDescription")
+                : kiloReady()
+                  ? language.t("settings.models.speechToTextModel.description")
+                  : language.t("settings.models.speechToText.disabledDescription")
+          }
+        >
+          <Show
+            when={!customSpeech()}
+            fallback={
+              <TextField
+                value={config().experimental?.speech_to_text_model ?? ""}
+                placeholder={language.t("settings.models.speechToTextModel.customPlaceholder")}
+                onChange={(value: string) => updateSpeech({ speech_to_text_model: value.trim() || null })}
+              />
+            }
+          >
+            <Tooltip
+              value={language.t("settings.models.speechToText.disabledDescription")}
+              placement="top"
+              inactive={kiloReady()}
+            >
+              <Select
+                options={speechOptions()}
+                current={speechOption()}
+                value={(item) => item.value}
+                label={(item) => `${item.label} (${item.provider})`}
+                onSelect={(item) =>
+                  updateSpeech({ speech_to_text_model: item?.value ?? DEFAULT_SPEECH_TO_TEXT_MODEL.id })
+                }
+                variant="secondary"
+                size="small"
+                triggerVariant="settings"
+                triggerProps={{
+                  "aria-label": `${language.t("settings.models.speechToTextModel.title")}: ${speechOption()?.label}`,
+                }}
+                disabled={!kiloReady()}
+                placeholder={DEFAULT_SPEECH_TO_TEXT_MODEL.label}
+              />
+            </Tooltip>
+          </Show>
+        </SettingsRow>
+        <SettingsRow
+          title={language.t("settings.models.hidePromptTraining.title")}
+          description={language.t("settings.models.hidePromptTraining.description")}
+          last
+        >
+          <Switch
+            checked={config().hide_prompt_training_models === true}
+            onChange={(checked: boolean) => updateConfig({ hide_prompt_training_models: checked })}
+            hideLabel
+          >
+            {language.t("settings.models.hidePromptTraining.title")}
+          </Switch>
         </SettingsRow>
       </Card>
 

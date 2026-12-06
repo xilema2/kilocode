@@ -1,71 +1,20 @@
 import { execFile } from "child_process"
-import type { DeviceAuthInitiateResponse, DeviceAuthPollResponse } from "../types.js"
+import type { DeviceAuthPollResponse } from "../types.js"
 import { poll } from "./polling.js"
-import { getKiloProfile, getKiloDefaultModel } from "../api/profile.js"
+import { initiateDeviceAuth, pollDeviceAuth } from "./device.js"
+import { defaultOrganizationId } from "../api/profile.js"
+import { resolveClientContext } from "../api/client-context.js"
 import { KILO_API_BASE, POLL_INTERVAL_MS } from "../api/constants.js"
 import type { AuthOuathResult } from "@kilocode/plugin"
-
-/**
- * Initiate device authorization flow
- * @returns Device authorization details
- * @throws Error if initiation fails
- */
-async function initiateDeviceAuth(): Promise<DeviceAuthInitiateResponse> {
-  const response = await fetch(`${KILO_API_BASE}/api/device-auth/codes`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-  })
-
-  if (!response.ok) {
-    if (response.status === 429) {
-      throw new Error("Too many pending authorization requests. Please try again later.")
-    }
-    throw new Error(`Failed to initiate device authorization: ${response.status}`)
-  }
-
-  const data = await response.json()
-  return data as DeviceAuthInitiateResponse
-}
-
-/**
- * Poll for device authorization status
- * @param code The verification code
- * @returns Poll response with status and optional token
- * @throws Error if polling fails
- */
-async function pollDeviceAuth(code: string): Promise<DeviceAuthPollResponse> {
-  const response = await fetch(`${KILO_API_BASE}/api/device-auth/codes/${code}`)
-
-  if (response.status === 202) {
-    return { status: "pending" }
-  }
-
-  if (response.status === 403) {
-    return { status: "denied" }
-  }
-
-  if (response.status === 410) {
-    return { status: "expired" }
-  }
-
-  if (!response.ok) {
-    throw new Error(`Failed to poll device authorization: ${response.status}`)
-  }
-
-  const data = await response.json()
-  return data as DeviceAuthPollResponse
-}
 
 /**
  * TUI-compatible device authorization flow
  *
  * This version is designed to work with the TUI dialog system.
  * It completes the OAuth flow and returns credentials.
- * Organization selection is handled separately by the TUI layer using the profile data.
+ * Resolve the initial organization; the TUI can offer an explicit selection afterward.
  */
-export async function authenticateWithDeviceAuthTUI(inputs?: Record<string, string>): Promise<AuthOuathResult> {
+export async function authenticateWithDeviceAuthTUI(_inputs?: Record<string, string>): Promise<AuthOuathResult> {
   // Step 1: Initiate device auth
   const authData = await initiateDeviceAuth()
   const { code, verificationUrl, expiresIn } = authData
@@ -127,13 +76,17 @@ export async function authenticateWithDeviceAuthTUI(inputs?: Record<string, stri
 
       const token = result.token
 
-      // For TUI version, complete with personal account by default
-      // Organization selection is handled by TUI after this callback completes
-      // The TUI will fetch the profile separately and show organization dialog if needed
-      const organizationId = undefined
-
-      // Fetch default model
-      const model = await getKiloDefaultModel(token, organizationId)
+      const context = await resolveClientContext({ origin: KILO_API_BASE, token, refresh: true })
+      const state = context.state
+      const organizationId = (() => {
+        // Keep the credential independently of work admission; never choose an alternate on denial.
+        if (state.status !== "available") return undefined
+        if (state.lockedOrganizationId !== null) {
+          return state.lockedOrganization.status === "available" ? state.lockedOrganizationId : undefined
+        }
+        const selected = context.profile && defaultOrganizationId(context.profile)
+        return state.organizations.some((org) => org.id === selected) ? selected : undefined
+      })()
 
       // Return success with OAuth credentials
       return {
@@ -142,6 +95,7 @@ export async function authenticateWithDeviceAuthTUI(inputs?: Record<string, stri
         refresh: token,
         access: token,
         expires: Date.now() + 365 * 24 * 60 * 60 * 1000, // 1 year
+        ...(organizationId && { accountId: organizationId }),
       }
     },
   }

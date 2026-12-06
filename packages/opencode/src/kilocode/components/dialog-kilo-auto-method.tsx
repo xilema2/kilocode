@@ -12,7 +12,7 @@ import { useDialog } from "@tui/ui/dialog"
 import { useSync } from "@tui/context/sync"
 import { useToast } from "@tui/ui/toast"
 import { Link } from "@tui/ui/link"
-import * as Clipboard from "@tui/util/clipboard"
+import * as Clipboard from "@tui/clipboard"
 import { DialogKiloOrganization } from "./dialog-kilo-organization.js"
 
 // These types are OpenCode-internal and imported at runtime
@@ -20,6 +20,13 @@ type UseSDK = any
 type UseTheme = any
 type ProviderAuthAuthorization = any
 type DialogModel = any
+
+/**
+ * The managed authorize reply names one exact attempt; the callback must carry it or the CLI refuses the attempt.
+ */
+export function managedCallbackInput(providerID: string, method: number, authorization: { attemptID?: string }) {
+  return { providerID, method, attemptID: authorization.attemptID }
+}
 
 interface KiloAutoMethodProps {
   index: number
@@ -43,7 +50,7 @@ export function KiloAutoMethod(props: KiloAutoMethodProps) {
   useKeyboard((evt: any) => {
     if (evt.name === "c" && !evt.ctrl && !evt.meta) {
       const code = props.authorization.instructions.match(/[A-Z0-9]{4}-[A-Z0-9]{4}/)?.[0] ?? props.authorization.url
-      Clipboard.copy(code)
+      Clipboard.write(code)
         .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
         .catch(toast.error)
     }
@@ -52,10 +59,9 @@ export function KiloAutoMethod(props: KiloAutoMethodProps) {
   onMount(async () => {
     try {
       // Step 1: Poll for OAuth completion
-      const result = await sdk.client.provider.oauth.callback({
-        providerID: props.providerID,
-        method: props.index,
-      })
+      const result = await sdk.client.provider.oauth.callback(
+        managedCallbackInput(props.providerID, props.index, props.authorization),
+      )
 
       if (result.error) {
         dialog.clear()
@@ -87,6 +93,7 @@ export function KiloAutoMethod(props: KiloAutoMethodProps) {
             organizations={profile.organizations!}
             userEmail={profile.email}
             providerID={props.providerID}
+            hasPersonalAccount={profile.hasPersonalAccount !== false}
             useSDK={props.useSDK}
             useTheme={props.useTheme}
             DialogModel={props.DialogModel}
